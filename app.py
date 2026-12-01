@@ -9,6 +9,7 @@ import secrets
 import hashlib
 import hmac
 import html
+import threading
 from urllib.parse import urlsplit
 from datetime import timezone
 import numpy as np
@@ -138,9 +139,105 @@ REPORTS_FOLDER = os.path.join(app.root_path, 'static', 'reports')
 for folder in [UPLOAD_FOLDER, EVIDENCE_FOLDER, REPORTS_FOLDER]:
     os.makedirs(folder, exist_ok=True)
 
+# =============================================================================
+# Production / cloud / edge mode detection + lazy pipeline initialization
+# =============================================================================
+# Failure mode for startup:
+#   * Edge device (local RTX 3050): SAFETYVISION_EDGE=1         -> full YOLOv8 pipeline
+#   * Production cloud (Render):    APP_ENV=production           -> lightweight placeholder,
+#                                                                 no YOLO / torch / best.pt
+#   * Development:                  APP_ENV=development          -> eager full pipeline
+#
+# All existing detection routes are gated behind ``get_pipeline()`` so that a cloud
+# container never constructs SafetyVisionPipeline() (and therefore never loads
+# ModelManager -> torch -> YOLO -> models/best.pt) during Gunicorn startup.
+_INIT_ENV = os.environ.get('APP_ENV', 'development').strip().lower()
+_IS_EDGE = os.environ.get('SAFETYVISION_EDGE', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+_IS_CLOUD = _INIT_ENV == 'production' or os.environ.get('SAFETYVISION_CLOUD', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+_MODEL_LOADING_ENABLED = _IS_EDGE or _INIT_ENV not in ('production', 'cloud')
+_PIPELINE = None
+
+
+def _create_pipeline(force_load_model=False):
+    """Create the pipeline object for the current deployment mode."""
+    if _MODEL_LOADING_ENABLED or force_load_model:
+        return SafetyVisionPipeline()
+    return CloudPipeline()
+
+
+def get_pipeline(force_load_model=False):
+    """Return the singleton pipeline instance (lazy, controlled loading).
+
+    Cloud deployments never trigger YOLO/torch import: the returned placeholder is
+    metadata-only and raises on any inference call.
+    """
+    global _PIPELINE
+    if _PIPELINE is None:
+        _PIPELINE = _create_pipeline(force_load_model=force_load_model)
+    return _PIPELINE
+
+
+class CloudPipeline:
+    """No-op / metadata-only pipeline for production cloud mode.
+
+    Loads nothing. Any call that would perform inference raises, so callers never
+    receive fake detection results. Metadata-only routes (health, dashboards,
+    model status) continue to work without touching GPU/PyTorch/Ultralytics.
+    """
+
+    def __init__(self):
+        self.model_mgr = ModelManager()
+        self.tracker = None
+        self.ppe_engine = None
+        self.zone_engine = None
+        self.context_engine = None
+        self.risk_engine = None
+        self._trackers_by_user = {}
+        self._tracker_locks = {}
+        self._lock = threading.RLock()
+        self._evidence_managers = {}
+
+    def get_stats(self):
+        return {
+            'model_name': 'YOLOv8n PPE & Hazard Detector (cloud)',
+            'model_path': None,
+            'device': 'CPU',
+            'device_name': 'CPU',
+            'classes': {},
+            'total_inferences': 0,
+            'total_detections': 0,
+            'last_latency_ms': 0.0,
+            'average_latency_ms': 0.0,
+            'current_fps': 0.0,
+            'average_confidence': 0.0,
+            'uptime_seconds': 0.0,
+        }
+
+    def process_frame(self, frame, camera_name="Laptop Webcam", auto_persist=True, user_id=None):
+        raise RuntimeError(
+            'Cloud inference is unavailable. Use the authenticated edge-event API '
+            '(POST /api/edge-event) or run detection on a local edge device.'
+        )
+
+    def reset_tracker(self, user_id=None):
+        pass
+
+    def get_live_session_person_results(self, user_id, session_uid=None, tracker_ids=None):
+        return []
+
+    def __getattr__(self, name):
+        # Transparently delegate unhandled attribute access to model_mgr so that
+        # existing templates/scripts that read a few model_mgr attributes still
+        # fail loudly instead of silently returning fake data.
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return getattr(self.model_mgr, name)
+
+
 # Initialize Database and Pipeline Singleton
 init_db()
-pipeline = SafetyVisionPipeline()
+# Lazy pipeline singleton (never constructs SafetyVisionPipeline() in cloud mode).
+pipeline = get_pipeline()
 session_manager = SessionManager.get_instance()
 video_service = VideoAnalysisService.get_instance()
 telegram_approval = TelegramDemoApprovalService(app.config)

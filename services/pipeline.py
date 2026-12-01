@@ -14,8 +14,16 @@ from core.evidence_manager import EvidenceManager
 from core.ppe_metrics import summarize_ppe
 
 class SafetyVisionPipeline:
-    def __init__(self):
-        self.model_mgr = ModelManager.get_instance()
+    """End-to-end safety detection pipeline.
+
+    The heavy :class:`core.model_manager.ModelManager` is injected by the caller so that
+    in production cloud mode the app can keep this object without importing PyTorch /
+    Ultralytics / models/best.pt.  Edge deployments pass a fully initialized
+    ModelManager.
+    """
+
+    def __init__(self, model_mgr=None):
+        self.model_mgr = model_mgr if model_mgr is not None else ModelManager.get_instance()
         self.tracker = PersonTracker(max_lost_frames=30, min_iou=0.20)
         self._trackers_by_user = {}
         self._tracker_locks = {}
